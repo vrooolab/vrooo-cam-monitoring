@@ -15,7 +15,8 @@ const FAILING_FFMPEG = join(HERE, 'fixtures', 'failing-ffmpeg.mjs');
 const TOKEN = 'token-uji-yang-cukup-panjang-0123456789';
 const PASSWORD = 'kata-sandi-uji-123';
 
-let agent, failingAgent, dashboard, dataDir, base, agentBase;
+let agent, failingAgent, dashboard, dataDir, base, agentBase, fakeDetector;
+const resets = [];
 
 const listen = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 
@@ -33,14 +34,27 @@ before(async () => {
   const closedPort = await listen(probe);
   await new Promise((resolve) => probe.close(resolve));
 
+  // detektor palsu: JSON seperti detector.py (plus bidang rahasia yang TIDAK boleh diteruskan dashboard)
+  fakeDetector = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) { res.writeHead(401); return res.end('{}'); }
+    if (req.method === 'POST' && req.url === '/reset') { resets.push(Date.now()); res.writeHead(200); return res.end('{"ok":true}'); }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      ready: true, counts: { motorcycle: 1, car: 0, heavy: 0 }, totals: { motorcycle: 3, car: 2, heavy: 1 }, line: null, crossings: null,
+      detections: [{ id: 7, class: 'motorcycle', conf: 0.8, box: [0.1, 0.2, 0.3, 0.4], confirmed: true }], fps: 2, secret: 'tidak-boleh-bocor',
+    }));
+  });
+  const detectorPort = await listen(fakeDetector);
+
   dataDir = await mkdtemp(join(tmpdir(), 'cam-e2e-'));
   dashboard = createDashboard({
     agentToken: TOKEN,
     dataDir,
     devices: [
-      { id: 'cam-ok', label: 'Kamera OK', host: '127.0.0.1', port: agentPort, enabled: true },
-      { id: 'cam-bad', label: 'Kamera Galat', host: '127.0.0.1', port: failingPort, enabled: true },
-      { id: 'cam-down', label: 'Tidak Ada', host: '127.0.0.1', port: closedPort, enabled: true },
+      { id: 'cam-ok', label: 'Kamera OK', host: '127.0.0.1', port: agentPort, enabled: true, detector: true, detectorPort },
+      { id: 'cam-nodet', label: 'Agent hidup, detektor mati', host: '127.0.0.1', port: agentPort, enabled: true, detector: true, detectorPort: closedPort },
+      { id: 'cam-bad', label: 'Kamera Galat', host: '127.0.0.1', port: failingPort, enabled: true, detector: false },
+      { id: 'cam-down', label: 'Tidak Ada', host: '127.0.0.1', port: closedPort, enabled: true, detector: true, detectorPort: closedPort },
       { id: 'cam-off', label: 'Nonaktif', host: '127.0.0.1', port: closedPort, enabled: false },
     ],
   });
@@ -52,6 +66,8 @@ after(async () => {
   await dashboard.close();
   await agent.close();
   await failingAgent.close();
+  fakeDetector.closeAllConnections?.();
+  await new Promise((r) => fakeDetector.close(r));
   await rm(dataDir, { recursive: true, force: true });
 });
 
@@ -200,6 +216,54 @@ test('dashboard: login, status perangkat, proxy aliran dan snapshot, logout', as
   assert.equal((await fetch(`${base}/logout`, { method: 'POST', headers: { ...auth, 'x-csrf-token': me.csrf, origin: 'http://situs-lain.example' } })).status, 403);
   assert.equal((await fetch(`${base}/logout`, { method: 'POST', headers: { ...auth, 'x-csrf-token': me.csrf } })).status, 204);
   assert.equal((await fetch(`${base}/api/me`, { headers: auth })).status, 401, 'session harus mati setelah logout');
+});
+
+test('dashboard: hasil deteksi diteruskan (bidang disaring) dan reset hitungan butuh CSRF', async () => {
+  assert.equal((await fetch(`${base}/api/detections`)).status, 401);
+  assert.equal((await fetch(`${base}/api/detections/cam-ok/reset`, { method: 'POST' })).status, 401);
+
+  const ok = await login();
+  const cookie = ok.headers.get('set-cookie').split(';')[0];
+  const auth = { cookie };
+  const { csrf } = await (await fetch(`${base}/api/me`, { headers: auth })).json();
+
+  const { detections } = await (await fetch(`${base}/api/detections`, { headers: auth })).json();
+  const byId = Object.fromEntries(detections.map((d) => [d.id, d]));
+  assert.equal(byId['cam-ok'].available, true);
+  assert.deepEqual(byId['cam-ok'].data.totals, { motorcycle: 3, car: 2, heavy: 1 });
+  assert.equal(byId['cam-ok'].data.detections[0].id, 7);
+  assert.equal('secret' in byId['cam-ok'].data, false, 'bidang di luar daftar putih tidak diteruskan');
+  assert.equal(byId['cam-down'].available, false);
+  assert.match(byId['cam-down'].error, /ditolak|tidak terjangkau|timeout/i);
+  assert.equal(byId['cam-bad'].available, false);
+  assert.equal(byId['cam-off'].available, false);
+
+  const reset = (headers) => fetch(`${base}/api/detections/cam-ok/reset`, { method: 'POST', headers: { ...auth, ...headers } });
+  assert.equal((await reset({})).status, 403, 'tanpa token CSRF ditolak');
+  assert.equal((await reset({ 'x-csrf-token': 'salah' })).status, 403);
+  assert.equal((await reset({ 'x-csrf-token': csrf, 'sec-fetch-site': 'cross-site' })).status, 403);
+  assert.equal(resets.length, 0);
+  assert.equal((await reset({ 'x-csrf-token': csrf })).status, 200);
+  assert.equal(resets.length, 1);
+  const unknown = await fetch(`${base}/api/detections/tidak-ada/reset`, { method: 'POST', headers: { ...auth, 'x-csrf-token': csrf } });
+  assert.equal(unknown.status, 404);
+  const noDet = await fetch(`${base}/api/detections/cam-bad/reset`, { method: 'POST', headers: { ...auth, 'x-csrf-token': csrf } });
+  assert.equal(noDet.status, 404, 'perangkat tanpa detektor tidak bisa direset');
+});
+
+test('dashboard: detektor mati tidak membuat agent yang hidup tampak tidak terjangkau', async () => {
+  const cookie = (await login()).headers.get('set-cookie').split(';')[0];
+  const auth = { cookie };
+  // poll deteksi lebih dulu (gagal: koneksi ditolak), baru poll status: status tidak boleh ikut dianggap gagal
+  for (let i = 0; i < 3; i++) {
+    const { detections } = await (await fetch(`${base}/api/detections`, { headers: auth })).json();
+    const d = detections.find((x) => x.id === 'cam-nodet');
+    assert.equal(d.available, false);
+    const { devices } = await (await fetch(`${base}/api/devices`, { headers: auth })).json();
+    assert.equal(devices.find((x) => x.id === 'cam-nodet').reachable, true, `putaran ${i}`);
+    assert.equal(devices.find((x) => x.id === 'cam-down').reachable, false);
+    await new Promise((r) => setTimeout(r, 1100)); // lewati cache 1 dtk
+  }
 });
 
 test('dashboard: terlalu banyak percobaan gagal mengunci login, termasuk kata sandi yang benar', async () => {

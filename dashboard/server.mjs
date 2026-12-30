@@ -3,6 +3,10 @@
 // Browser hanya berbicara dengan server ini. Aliran kamera diteruskan (proxy) dari agent di tiap Raspberry Pi
 // dengan token agent, sehingga token tidak pernah sampai ke browser dan agent tidak perlu dibuka ke pengguna.
 
+// Nama .local (mDNS) yang tidak bisa di-resolve memblokir satu thread DNS Node selama ±5 detik. Threadpool bawaan hanya 4,
+// jadi beberapa perangkat offline bisa membuat perangkat yang hidup ikut kehabisan thread. Harus diatur sebelum threadpool dipakai.
+process.env.UV_THREADPOOL_SIZE ||= '16';
+
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { readFileSync, existsSync } from 'node:fs';
@@ -35,7 +39,10 @@ export function loadDevices(file) {
     if (ids.has(d.id)) throw new Error(`${file}: id ganda: ${d.id}`);
     ids.add(d.id);
     if (typeof d.host !== 'string' || !d.host) throw new Error(`${file}: perangkat ${d.id} tidak punya host`);
-    return { id: d.id, label: d.label ?? d.id, host: d.host, port: Number(d.port ?? 8081), enabled: d.enabled !== false };
+    return {
+      id: d.id, label: d.label ?? d.id, host: d.host, port: Number(d.port ?? 8081), enabled: d.enabled !== false,
+      detectorPort: Number(d.detectorPort ?? 8082), detector: d.detector !== false,
+    };
   });
 }
 
@@ -57,6 +64,7 @@ export function createDashboard(opts) {
     cookieSecure = false,
     idleHours = 8,
     now = Date.now,
+    failBackoffMs = 8000,
   } = opts;
   if (!agentToken || agentToken.length < 16) throw new Error('AGENT_TOKEN wajib diisi (minimal 16 karakter)');
 
@@ -154,18 +162,50 @@ export function createDashboard(opts) {
     return redirect(res, '/', { 'Set-Cookie': cookie });
   }
 
+  // ---- penjaga koneksi ----
+  // Perangkat yang gagal terhubung (host tidak ketemu, timeout, ditolak) tidak dicoba lagi selama failBackoffMs, dan kegagalan itu
+  // dipakai bersama oleh semua jenis poll ke host yang sama. Permintaan yang masih berjalan ke host yang sama juga dipakai bersama,
+  // sehingga polling cepat tidak menumpuk pencarian DNS yang macet.
+  // Galat tingkat host (DNS gagal, host tidak terjangkau) berlaku untuk semua port perangkat itu. Galat lain (koneksi ditolak,
+  // timeout) hanya untuk port yang bersangkutan: detektor mati tidak boleh membuat agent yang hidup tampak mati.
+  const HOST_LEVEL = new Set(['ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']);
+  const failures = new Map(); // "host" atau "host:port" -> { at, error }
+  const inflight = new Map(); // kunci -> Promise
+  const lastFailure = (host, port) => failures.get(host) ?? failures.get(`${host}:${port}`) ?? null;
+  function shared(key, host, port, run) {
+    if (inflight.has(key)) return inflight.get(key);
+    const p = run().then((out) => {
+      const fkey = out.hostLevel ? host : `${host}:${port}`;
+      if (out.connectFailed) failures.set(fkey, { at: Date.now(), error: out.error });
+      else { failures.delete(host); failures.delete(`${host}:${port}`); }
+      return out;
+    }).finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+  const failure = (err) => ({ error: describeError(err), connectFailed: true, hostLevel: HOST_LEVEL.has(err?.cause?.code ?? err?.code) });
+
   // ---- status perangkat ----
   async function pollDevice(d) {
-    const base = { id: d.id, label: d.label, host: d.host, port: d.port, enabled: d.enabled };
+    const base = { id: d.id, label: d.label, host: d.host, port: d.port, enabled: d.enabled, detector: d.detector !== false };
     if (!d.enabled) return { ...base, reachable: false, agent: null, error: null };
-    try {
-      const r = await fetch(`http://${d.host}:${d.port}/status`, { headers: agentAuth, signal: AbortSignal.timeout(2500) });
-      if (r.status === 401) return { ...base, reachable: false, agent: null, error: 'Token agent ditolak (token berbeda)' };
-      if (!r.ok) return { ...base, reachable: false, agent: null, error: `Agent menjawab ${r.status}` };
-      return { ...base, reachable: true, agent: await r.json(), error: null };
-    } catch (err) {
-      return { ...base, reachable: false, agent: null, error: describeError(err) };
+    const probe = () => shared(`status:${d.id}`, d.host, d.port, async () => {
+      try {
+        const r = await fetch(`http://${d.host}:${d.port}/status`, { headers: agentAuth, signal: AbortSignal.timeout(2500) });
+        if (r.status === 401) return { error: 'Token agent ditolak (token berbeda)' };
+        if (!r.ok) return { error: `Agent menjawab ${r.status}` };
+        return { agent: await r.json() };
+      } catch (err) {
+        return failure(err);
+      }
+    });
+    const last = lastFailure(d.host, d.port);
+    if (last) { // gagal sebelumnya: jawab segera, coba ulang di latar belakang setelah masa jeda (poll tidak ikut menunggu timeout)
+      if (Date.now() - last.at >= failBackoffMs) probe();
+      return { ...base, reachable: false, agent: null, error: last.error };
     }
+    const out = await probe();
+    return out.agent ? { ...base, reachable: true, agent: out.agent, error: null } : { ...base, reachable: false, agent: null, error: out.error };
   }
 
   let cache = { at: 0, promise: null };
@@ -173,6 +213,38 @@ export function createDashboard(opts) {
     if (cache.promise && Date.now() - cache.at < 1000) return cache.promise;
     cache = { at: Date.now(), promise: Promise.all(devices.map(pollDevice)) };
     return cache.promise;
+  }
+
+  // ---- hasil deteksi (detektor YOLO di tiap Pi, port detectorPort) ----
+  const DET_FIELDS = ['ready', 'error', 'imgsz', 'classes', 'counts', 'totals', 'crossings', 'line', 'roi', 'detections',
+    'fps', 'inferMs', 'totalMs', 'skipped', 'motion', 'tracks', 'tempC', 'throttled', 'slowFactor', 'model', 'version'];
+  async function pollDetector(d) {
+    const base = { id: d.id, available: false, data: null, error: null };
+    if (!d.enabled || !d.detector) return { ...base, error: 'Detektor tidak diaktifkan' };
+    const probe = () => shared(`det:${d.id}`, d.host, d.detectorPort, async () => {
+      try {
+        const r = await fetch(`http://${d.host}:${d.detectorPort}/detections`, { headers: agentAuth, signal: AbortSignal.timeout(2500) });
+        if (r.status === 401) return { error: 'Token detektor ditolak' };
+        if (!r.ok) return { error: `Detektor menjawab ${r.status}` };
+        const full = await r.json();
+        return { data: Object.fromEntries(DET_FIELDS.filter((k) => k in full).map((k) => [k, full[k]])) };
+      } catch (err) {
+        return failure(err);
+      }
+    });
+    const last = lastFailure(d.host, d.detectorPort);
+    if (last) {
+      if (Date.now() - last.at >= failBackoffMs) probe();
+      return { ...base, error: last.error };
+    }
+    const out = await probe();
+    return out.data ? { ...base, available: true, data: out.data } : { ...base, error: out.error };
+  }
+  let detCache = { at: 0, promise: null };
+  function pollAllDetectors() {
+    if (detCache.promise && Date.now() - detCache.at < 400) return detCache.promise;
+    detCache = { at: Date.now(), promise: Promise.all(devices.map(pollDetector)) };
+    return detCache.promise;
   }
 
   // ---- proxy aliran kamera ----
@@ -232,6 +304,21 @@ export function createDashboard(opts) {
     if (req.method === 'GET' && path === '/') return sendFile(res, join(publicDir, 'index.html'));
     if (req.method === 'GET' && path === '/api/me') return json(res, 200, { user: session.user, csrf: session.csrf });
     if (req.method === 'GET' && path === '/api/devices') return json(res, 200, { devices: await pollAll(), at: Date.now() });
+    if (req.method === 'GET' && path === '/api/detections') return json(res, 200, { detections: await pollAllDetectors(), at: Date.now() });
+
+    const resetMatch = /^\/api\/detections\/([A-Za-z0-9_-]+)\/reset$/.exec(path);
+    if (req.method === 'POST' && resetMatch) {
+      if (!sameOrigin(req) || req.headers['x-csrf-token'] !== session.csrf) return json(res, 403, { error: 'CSRF tidak valid' });
+      const device = byId.get(resetMatch[1]);
+      if (!device || !device.enabled || !device.detector) return json(res, 404, { error: 'Perangkat tidak ditemukan atau detektor nonaktif' });
+      try {
+        const r = await fetch(`http://${device.host}:${device.detectorPort}/reset`, { method: 'POST', headers: agentAuth, signal: AbortSignal.timeout(2500) });
+        detCache = { at: 0, promise: null };
+        return json(res, r.ok ? 200 : 502, r.ok ? { ok: true } : { error: `Detektor menjawab ${r.status}` });
+      } catch (err) {
+        return json(res, 502, { error: describeError(err) });
+      }
+    }
 
     if (req.method === 'POST' && path === '/logout') {
       if (!sameOrigin(req) || req.headers['x-csrf-token'] !== session.csrf) return json(res, 403, { error: 'CSRF tidak valid' });

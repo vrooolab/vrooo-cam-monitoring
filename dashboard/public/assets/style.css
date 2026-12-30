@@ -216,3 +216,13 @@ h1, h2, p { margin: 0; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .topbar, .grid { padding-left: 14px; padding-right: 14px; }
 }
+
+/* ---- deteksi kendaraan ---- */
+.det-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.det { padding: 8px 14px 0; display: grid; gap: 4px; font-size: 13px; }
+.det[hidden] { display: none; }
+.det-row { display: flex; gap: 10px; align-items: baseline; }
+.det-row[hidden] { display: none; }
+.det-label { flex: 0 0 5.5em; color: var(--muted); }
+.det-vals { font-weight: 600; font-variant-numeric: tabular-nums; }
+.det-note { margin: 2px 0 0; font-size: 12px; }
