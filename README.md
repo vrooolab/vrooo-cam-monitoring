@@ -62,7 +62,14 @@ Konfigurasi di `/etc/vrooo-detector.env` di Pi: `MODEL` (320 atau 416), `DET_FPS
 `ROI` (pecahan `x0,y0,x1,y1` area jalan; sangat disarankan, memperbesar kendaraan pada input kecil), `THERMAL_SOFT_C` (78),
 `MOTION_SKIP` (1), `MOTION_THRESH` (3,0) dan `REFRESH_S` (5): inferensi dilewati bila adegan tidak berubah (selisih citra mini < ambang) dan dipaksa segar tiap `REFRESH_S` detik.
 Status `/detections` memuat `motion` dan `skipped` untuk menyetel ambang. Derau kamera C270 yang diukur: median ±1,5.
+`COUNT_LINE` (garis hitung `x0,y0,x1,y1`), `TRACK_MIN_HITS` (2), `TRACK_MAX_MISS` (3).
+Setiap kendaraan mendapat ID; `totals` = kendaraan unik per kelas sejak mulai/reset, `crossings` = yang menyeberang garis per arah
+(`positive`/`negative` = sisi kiri/kanan garis menurut arah dari titik 1 ke titik 2). Kendaraan yang hanya terlihat satu kali
+(`TRACK_MIN_HITS`) tidak dihitung. Reset: tombol di dashboard, atau `POST /reset` ke detektor dengan token.
 Setelah mengubah: `sudo systemctl restart vrooo-detector`.
+
+Dashboard menampilkan kotak + ID + hitungan di tiap tile (port detektor: `detectorPort` di `devices.json`, bawaan 8082;
+`"detector": false` untuk perangkat tanpa detektor). Kotak putus-putus = baru terlihat sekali, belum dihitung.
 
 Tes detektor butuh numpy, pillow, onnxruntime (mis. di venv): `python -m unittest discover -s detector -p test_detector.py`.
 Tes integrasi aktif bila `MODEL` dan `TEST_IMAGE` diisi dan Ultralytics terpasang.

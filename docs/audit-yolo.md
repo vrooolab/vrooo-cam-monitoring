@@ -39,6 +39,8 @@ mengurangi piksel yang dikirim ke model (ROI, ukuran input) atau frekuensi detek
 - `pi-1` pernah **under-voltage** dan throttle suhu (`get_throttled=0xd0005` saat beban penuh), suhu 61 °C saat diam.
   Pakai catu daya 5 V/3 A asli dan pasang heatsink + kipas. Tanpa itu FPS jatuh dan tidak stabil.
 - `pi-3` bersih (`0x0`, 56 °C saat diam).
+- **Tidak ada kipas yang menyala di Pi mana pun** (kipas jumper belum berfungsi, penyebab belum diketahui). Pada uji beban 4 inti selama 60 dtk tanpa kipas,
+  suhu mendatar di 51 °C (`pi-1`) dan 69 °C (`pi-3`) tanpa throttle baru. Catu daya `pi-1` masih adaptor bawaan; under-voltage perlu dipantau (`vcgencmd get_throttled`).
 - `/tmp` Pi adalah tmpfs (RAM 1,9 GB): `pip install torch` gagal "No space left" di sana. Karena itu torch hanya dipakai di laptop.
 
 ## Beban menurut laju deteksi (`pi-1`, kamera ditonton dashboard, 320 px)
