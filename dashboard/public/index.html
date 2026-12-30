@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monitoring Kamera VROOO</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Monitoring Kamera VROOO</h1>
+      <p id="summary" class="muted">Memuat status perangkat…</p>
+    </div>
+    <div class="topbar-actions">
+      <span id="updated" class="muted" aria-live="off"></span>
+      <button id="toggle-all" class="btn" type="button">Jeda semua</button>
+      <span id="user" class="muted"></span>
+      <button id="logout" class="btn" type="button">Keluar</button>
+    </div>
+  </header>
+  <p id="banner" class="banner" role="alert" hidden></p>
+  <main id="grid" class="grid" aria-label="Kamera"></main>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

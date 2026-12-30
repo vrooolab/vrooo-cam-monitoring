@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Masuk · Monitoring Kamera VROOO</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <h1>Monitoring Kamera VROOO</h1>
+    <p class="muted">Masuk untuk melihat kamera di setiap Raspberry Pi.</p>
+    <p id="login-error" class="form-error" role="alert" hidden></p>
+    <form method="post" action="/login" autocomplete="on">
+      <label for="username">Nama pengguna</label>
+      <input id="username" name="username" type="text" autocomplete="username" maxlength="32" required autofocus>
+      <label for="password">Kata sandi</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required>
+      <button type="submit" class="btn primary">Masuk</button>
+    </form>
+  </main>
+  <script src="/assets/login.js"></script>
+</body>
+</html>

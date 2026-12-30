@@ -1,0 +1,8 @@
+{
+  "devices": [
+    { "id": "pi-1", "label": "pi-1", "host": "pi-1.local", "port": 8081, "enabled": true },
+    { "id": "pi-2", "label": "pi-2", "host": "pi-2.local", "port": 8081, "enabled": true },
+    { "id": "pi-3", "label": "pi-3", "host": "pi-3.local", "port": 8081, "enabled": true },
+    { "id": "pi-4", "label": "pi-4", "host": "pi-4.local", "port": 8081, "enabled": true }
+  ]
+}
