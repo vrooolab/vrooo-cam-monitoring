@@ -1,0 +1,20 @@
+{
+  "name": "vrooo-cam-monitoring",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dashboard monitoring kamera USB pada Raspberry Pi untuk proyek VROOO.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "start": "node --env-file-if-exists=.env dashboard/server.mjs",
+    "agent": "node --env-file-if-exists=.env agent/agent.mjs",
+    "user:add": "node scripts/user-add.mjs",
+    "deploy": "bash scripts/push-agent.sh",
+    "test": "node --test \"test/**/*.test.mjs\"",
+    "deploy:detector": "bash scripts/push-detector.sh",
+    "test:detector": "python3 -m unittest discover -s detector -p test_detector.py"
+  }
+}
