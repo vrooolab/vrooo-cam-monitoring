@@ -35,6 +35,9 @@ THREADS=${THREADS:-2}
 CONF=${CONF:-0.35}
 # ROI=0.0,0.3,1.0,1.0   pecahan x0,y0,x1,y1 area jalan; kosongkan untuk seluruh frame
 THERMAL_SOFT_C=${THERMAL_SOFT_C:-78}
+# COUNT_LINE=0.0,0.6,1.0,0.6   garis hitung x0,y0,x1,y1 (pecahan 0..1); hitung kendaraan yang menyeberang per arah
+# TRACK_MIN_HITS=2             deteksi minimal agar kendaraan dianggap nyata dan masuk hitungan unik
+# TRACK_MAX_MISS=3             langkah inferensi tanpa deteksi sebelum trek dihapus
 EOF2
   )
 else

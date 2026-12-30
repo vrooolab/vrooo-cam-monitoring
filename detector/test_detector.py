@@ -84,6 +84,55 @@ class Motion(unittest.TestCase):
         self.assertFalse(d.load_config({"AGENT_TOKEN": "x" * 20, "MOTION_SKIP": "0"})["motion_skip"])
 
 
+class Http(unittest.TestCase):
+    def setUp(self):
+        import json as _json
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        self.json, self.urlerr, self.urlreq = _json, urllib.error, urllib.request
+        cfg = d.load_config({"AGENT_TOKEN": "t" * 20, "COUNT_LINE": "0.1,0.5,0.9,0.5"})
+        self.state = d.State(cfg, 320)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), d.make_handler(self.state, "t" * 20))
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def call(self, path, method="GET", token="t" * 20):
+        req = self.urlreq.Request(f"http://127.0.0.1:{self.port}{path}", method=method, data=b"" if method == "POST" else None)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with self.urlreq.urlopen(req, timeout=5) as r:
+                return r.status, self.json.loads(r.read())
+        except self.urlerr.HTTPError as e:
+            return e.code, None
+
+    def test_auth_dan_isi(self):
+        self.assertEqual(self.call("/detections", token=None)[0], 401)
+        self.assertEqual(self.call("/detections", token="salah" * 5)[0], 401)
+        code, body = self.call("/detections")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["totals"], {"motorcycle": 0, "car": 0, "heavy": 0})
+        self.assertEqual(body["line"], [0.1, 0.5, 0.9, 0.5])
+
+    def test_reset_butuh_token_dan_menyalakan_penanda(self):
+        self.assertEqual(self.call("/reset", "POST", token=None)[0], 401)
+        self.assertFalse(self.state.reset_requested.is_set())
+        self.assertEqual(self.call("/reset", "POST")[0], 200)
+        self.assertTrue(self.state.reset_requested.is_set())
+        self.assertEqual(self.call("/lain", "POST")[0], 404)
+
+    def test_count_line_tidak_valid(self):
+        for bad in ("0.1,0.5,0.9", "0.5,0.5,0.5,0.5", "0,0,2,1"):
+            with self.assertRaises(SystemExit):
+                d.load_config({"AGENT_TOKEN": "t" * 20, "COUNT_LINE": bad})
+
+
 class Prepare(unittest.TestCase):
     def test_bentuk_dan_letterbox(self):
         t, m = d.prepare(jpeg(640, 480), 320)

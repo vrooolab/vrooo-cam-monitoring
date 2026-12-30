@@ -11,7 +11,7 @@ MODEL_FILE="${MODEL:-models/yolov8n-320.onnx}"
 for host in "$@"; do
   target="$SSH_USER@${host%.local}.local"
   echo "== $target"
-  tar -C "$ROOT/detector" -cf - detector.py requirements.txt install.sh "$MODEL_FILE" \
+  tar -C "$ROOT/detector" -cf - detector.py tracker.py requirements.txt install.sh "$MODEL_FILE" \
     | ssh "$target" 'mkdir -p ~/vrooo-detector && tar -xf - -C ~/vrooo-detector'
   ssh -t "$target" "sudo MODEL=$MODEL_FILE bash ~/vrooo-detector/install.sh"
 done

@@ -14,6 +14,9 @@ Optimasi (urut dari yang paling berpengaruh):
   6. Laju deteksi turun otomatis saat suhu mendekati batas throttle dan pulih saat dingin.
   7. Inferensi dilewati bila adegan tidak berubah (selisih citra mini 80x60 kecil); hasil terakhir dipakai ulang dan
      dipaksa segar tiap REFRESH_S detik. Perbandingan terhadap frame yang terakhir DIPROSES, jadi perubahan lambat tetap tertangkap.
+
+Pelacakan (tracker.py): setiap kendaraan mendapat ID; `totals` = kendaraan unik per kelas sejak mulai/reset (POST /reset);
+`crossings` = penyeberangan COUNT_LINE per arah bila garis diisi.
 """
 import http.client
 import io
@@ -28,7 +31,9 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-VERSION = "0.1.0"
+from tracker import Tracker
+
+VERSION = "0.2.0"
 
 # Peta kelas COCO -> id kelas engine VROOO. Ubah hanya bila daftar kelas engine berubah.
 COCO_TO_ENGINE = {2: "car", 3: "motorcycle", 5: "heavy", 7: "heavy"}
@@ -52,6 +57,13 @@ def load_config(env=os.environ):
         if len(parts) != 4 or not (0 <= parts[0] < parts[2] <= 1 and 0 <= parts[1] < parts[3] <= 1):
             raise SystemExit("ROI harus 'x0,y0,x1,y1' pecahan 0..1 dengan x0<x1 dan y0<y1")
         roi = tuple(parts)
+    line = None
+    raw_line = env.get("COUNT_LINE", "").strip()
+    if raw_line:
+        parts = [float(p) for p in raw_line.split(",")]
+        if len(parts) != 4 or not all(0 <= p <= 1 for p in parts) or (parts[0], parts[1]) == (parts[2], parts[3]):
+            raise SystemExit("COUNT_LINE harus 'x0,y0,x1,y1' pecahan 0..1 dengan dua titik berbeda")
+        line = tuple(parts)
     token = env.get("AGENT_TOKEN", "")
     if len(token) < 16:
         raise SystemExit("AGENT_TOKEN wajib diisi (minimal 16 karakter)")
@@ -64,6 +76,9 @@ def load_config(env=os.environ):
         "iou": num("IOU", 0.5),
         "threads": num("THREADS", 2, int),
         "roi": roi,
+        "count_line": line,
+        "track_min_hits": num("TRACK_MIN_HITS", 2, int),
+        "track_max_miss": num("TRACK_MAX_MISS", 3, int),
         "host": env.get("DETECTOR_HOST", "0.0.0.0"),
         "port": num("DETECTOR_PORT", 8082, int),
         "thermal_soft": num("THERMAL_SOFT_C", 78.0),
@@ -243,9 +258,11 @@ def read_throttled():
 class State:
     def __init__(self, cfg, imgsz):
         self.lock = threading.Lock()
+        self.reset_requested = threading.Event()
         self.data = {"service": "vrooo-detector", "version": VERSION, "ready": False, "imgsz": imgsz,
                      "model": os.path.basename(cfg["model"]), "roi": cfg["roi"], "classes": ENGINE_CLASSES,
-                     "counts": {c: 0 for c in ENGINE_CLASSES}, "detections": [], "ts": None}
+                     "counts": {c: 0 for c in ENGINE_CLASSES}, "detections": [], "ts": None,
+                     "totals": {c: 0 for c in ENGINE_CLASSES}, "crossings": None, "line": cfg["count_line"]}
 
     def update(self, **kw):
         with self.lock:
@@ -261,6 +278,22 @@ def make_handler(state, token):
         def log_message(self, *a):
             pass
 
+        def _send(self, code, body):
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.headers.get("Authorization", "") != f"Bearer {token}":
+                return self._send(401, b'{"error":"tidak berwenang"}')
+            if self.path.split("?")[0] != "/reset":
+                return self._send(404, b'{"error":"tidak ditemukan"}')
+            state.reset_requested.set()                 # diproses loop utama agar pelacak tidak diakses dua thread
+            self._send(200, b'{"ok":true}')
+
         def do_GET(self):
             if self.headers.get("Authorization", "") != f"Bearer {token}":
                 body, code = b'{"error":"tidak berwenang"}', 401
@@ -275,6 +308,10 @@ def make_handler(state, token):
             self.end_headers()
             self.wfile.write(body)
     return H
+
+
+def _crossings(tracker):
+    return None if tracker.line is None else {k: dict(v) for k, v in tracker.crossings.items()}
 
 
 # ------------------------------------------------------------------------ main loop
@@ -301,10 +338,16 @@ def main():
 
     base_interval = 1.0 / cfg["fps"]
     slow = 1.0                                         # pengali interval akibat suhu
+    tracker = Tracker(ENGINE_CLASSES, min_hits=cfg["track_min_hits"], max_misses=cfg["track_max_miss"],
+                      line=cfg["count_line"])
     seq, last_start, ema_ms, done, window_t0 = 0, 0.0, None, 0, time.time()
     prev_sig, last_infer, skipped = None, 0.0, 0
     temp, throttled, health_at = read_temp(), read_throttled(), 0.0
     while True:
+        if state.reset_requested.is_set():
+            state.reset_requested.clear()
+            tracker.reset_counts()
+            state.update(totals=dict(tracker.totals), crossings=_crossings(tracker))
         wait = max(0.0, last_start + base_interval * slow - time.time())
         if wait:
             time.sleep(wait)
@@ -336,7 +379,7 @@ def main():
         t1 = time.perf_counter()
         pred = sess.run(None, {inp.name: tensor})[0]
         t2 = time.perf_counter()
-        dets = postprocess(pred, meta, cfg["conf"], cfg["iou"])
+        dets = tracker.update(postprocess(pred, meta, cfg["conf"], cfg["iou"]))
         t3 = time.perf_counter()
         ms = (t3 - t0) * 1000
         ema_ms = ms if ema_ms is None else ema_ms * 0.8 + ms * 0.2
@@ -351,7 +394,8 @@ def main():
                      inferMs=round((t2 - t1) * 1000, 1), totalMs=round(ema_ms, 1),
                      prepMs=round((t1 - t0) * 1000, 1), postMs=round((t3 - t2) * 1000, 1),
                      fps=round(fps, 2), targetFps=cfg["fps"], slowFactor=round(slow, 2),
-                     tempC=temp, throttled=throttled, counts=counts, detections=dets)
+                     tempC=temp, throttled=throttled, counts=counts, detections=dets,
+                     totals=dict(tracker.totals), crossings=_crossings(tracker), tracks=len(tracker.tracks))
 
 
 if __name__ == "__main__":
